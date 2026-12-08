@@ -4,6 +4,7 @@ backend/__pycache__/
 *.pyc
 backend/geocoding_cache.db*
 backend/app.db*
+backend/.jwt_secret
 
 # Node
 frontend/node_modules/

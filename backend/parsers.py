@@ -421,7 +421,7 @@ def _to_float(value: Any) -> float | None:
 
 
 # ---------------------------------------------------------------------------
-# Local fallback: extract likely locations without any LLM.
+# Date finding — used by the table parsers when a notes cell carries the date.
 # ---------------------------------------------------------------------------
 _MONTHS: dict[str, int] = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -441,10 +441,15 @@ _DATE_PATTERNS = [
 
 def _find_date(line: str) -> str:
     """Return the first date found in *line* as ISO ``YYYY-MM-DD`` or ``MM-DD``."""
-    for pattern in _DATE_PATTERNS[:2]:
-        m = pattern.search(line)
-        if not m:
-            continue
+    # Pattern 0 is ISO (YYYY-MM-DD) — the groups are year, month, day.
+    m = _DATE_PATTERNS[0].search(line)
+    if m:
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            return f"{year:04d}-{month:02d}-{day:02d}"
+    # Pattern 1 is day-first (DD/MM/YYYY) — the app's slash-date convention.
+    m = _DATE_PATTERNS[1].search(line)
+    if m:
         first, second, third = m.groups()
         if len(third) == 2:
             third = ("20" if int(third) <= 35 else "19") + third
@@ -459,71 +464,6 @@ def _find_date(line: str) -> str:
         base = f"{month:02d}-{day:02d}"
         return f"{year}-{base}" if year else base
     return ""
-
-
-def _strip_noise(line: str) -> str:
-    """Remove date/time tokens from *line* so the remaining text is the location name."""
-    s = line
-    for pattern in _DATE_PATTERNS:
-        s = pattern.sub(" ", s)
-    s = re.sub(r"\b\d{1,2}:\d{2}\s*(?:am|pm)?\b", " ", s, flags=re.I)
-    s = re.sub(r"\b\d{1,2}\s*(?:am|pm)\b", " ", s, flags=re.I)
-    return s
-
-
-def heuristic_parse(text: str) -> list[dict[str, Any]]:
-    """Very light, dependency-free location extraction (LLM offline fallback).
-
-    The heuristic is deliberately loose — it favours returning *some* candidates
-    over returning nothing, because the user can always edit the table.
-    """
-    stops: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    skip_words = {
-        "itinerary", "day", "agenda", "schedule", "travel plan", "trip",
-        "route", "details", "notes",
-    }
-
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-
-        date = _find_date(line)
-        candidate = _strip_noise(line)
-
-        # Remove "Day N …" prefix, numbered-list prefixes, and bullet markers
-        candidate = re.sub(r"^(?:day\s*\d+\s*[-–:.,)]*\s*)", "", candidate, flags=re.I)
-        candidate = re.sub(r"^\s*(?:\d{1,3}\s*[-–.:)]?\s*|[-•*]\s+)", "", candidate)
-        candidate = re.sub(r"[-–]\s*\d{1,2}\s*$", "", candidate)
-        candidate = re.sub(r"\s+", " ", candidate).strip(" -–.:,;/")
-
-        if len(candidate) < 3 or len(candidate) > 90:
-            continue
-        if candidate.lower() in skip_words:
-            continue
-        if re.fullmatch(r"[\d\s%$€£,./-]+", candidate):
-            continue
-
-        key = candidate.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-
-        stops.append(
-            {
-                "order": len(stops) + 1,
-                "location": candidate,
-                "exact_location": candidate,
-                "start_date": date,
-                "end_date": date,
-                "category": classify_category(date, date) if date else "",
-                "notes": "",
-                "lat": None,
-                "lng": None,
-            }
-        )
-    return stops
 
 
 # ---------------------------------------------------------------------------

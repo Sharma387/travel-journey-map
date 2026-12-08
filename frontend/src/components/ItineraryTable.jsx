@@ -237,6 +237,18 @@ export default function ItineraryTable({
           </button>
         </div>
       </div>
+      {!collapsed && (
+        <div className="border-b border-slate-100 px-3 py-1.5 text-[10px] leading-relaxed text-slate-400">
+          <span className="font-semibold text-slate-500">How to use:</span>{" "}
+          <span title="Move a stop up/down in the journey order">↑↓</span> reorder ·{" "}
+          <span title="Search Nominatim and pick the right place when the AI guess was wrong">🔍</span> fix location ·{" "}
+          <span title="Center the map on this stop">◎</span> show on map ·{" "}
+          <span title="Delete this stop">✕</span> delete ·{" "}
+          <span title="Not geocoded yet, or the AI was uncertain — needs attention">⚠</span>{" "}
+          needs attention · <span className="text-amber-700">amber rows</span> = AI
+          was unsure, review first
+        </div>
+      )}
       {collapsed ? (
         <button
           type="button"
@@ -277,7 +289,11 @@ export default function ItineraryTable({
                     </td>
                   </tr>
                 )}
-                <tr className="border-t border-slate-100 align-top">
+                <tr
+                  className={`border-t border-slate-100 align-top ${
+                    stop.confirmed === false ? "bg-amber-50/60" : ""
+                  }`}
+                >
                   {/* Order / reorder */}
                   <td className="px-2 py-1">
                     <div className="flex items-center gap-0.5">

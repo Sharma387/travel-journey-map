@@ -1,4 +1,15 @@
 /** Fetch with an optional AbortSignal and a default timeout. */
+
+// Centralized 401 (expired/invalid JWT) handling: request() invokes this
+// handler whenever an endpoint answers 401, except for the login endpoint so
+// failed logins still surface their own errors. App registers the actual
+// handler so session state — not the transport layer — decides what
+// "logged out" means.
+let unauthorizedHandler = null;
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = typeof handler === "function" ? handler : null;
+}
+
 async function request(url, options, timeoutMs = 60_000) {
   const hasExternalSignal = Boolean(options?.signal);
   const controller = new AbortController();
@@ -8,6 +19,11 @@ async function request(url, options, timeoutMs = 60_000) {
   try {
     const res = await fetch(url, { ...options, signal: options?.signal || controller.signal });
     if (!res.ok) {
+      // Expired/invalid token: notify the app once per response. Idempotent —
+      // parallel 401s just re-run the (safe) handler instead of looping.
+      if (res.status === 401 && !url.includes("/api/auth/login")) {
+        unauthorizedHandler?.();
+      }
       let detail = `Request failed (${res.status})`;
       try {
         const body = await res.json();

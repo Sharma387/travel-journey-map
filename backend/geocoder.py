@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -128,6 +130,14 @@ class Geocoder:
         self.db_path = Path(db_path)
         self._geolocator = Nominatim(user_agent=user_agent, timeout=10)
         self._last_request = 0.0
+        self._rate_lock = threading.Lock()
+        # State/country boundary polygons are only needed for the map's
+        # overlay toggles — they are prefetched in the background (still
+        # rate-limited through the shared _wait_rate_limit) so a fresh geocode
+        # returns marker coordinates without waiting for boundary lookups.
+        self._boundary_pool = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="nominatim-boundary"
+        )
         self._init_db()
 
     # ------------------------------------------------------------------
@@ -233,10 +243,26 @@ class Geocoder:
             )
 
     def _wait_rate_limit(self) -> None:
-        wait = self.delay - (time.monotonic() - self._last_request)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_request = time.monotonic()
+        # The lock spans the sleep so concurrent callers are *scheduled* at
+        # least ``delay`` apart. The actual Nominatim HTTP request happens
+        # outside the lock (in geocode / search_*), so network work is never
+        # serialized behind it.
+        with self._rate_lock:
+            wait = self.delay - (time.monotonic() - self._last_request)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_request = time.monotonic()
+
+    def _boundary_from_cache(self, query: str) -> dict[str, Any] | None:
+        """Cached boundary polygon for a state/country query — no network.
+
+        Returns None when the boundary hasn't been fetched (yet), so callers
+        can distinguish "not cached" from "cached and known to be missing".
+        """
+        cached = self._cached(_normalize(query))
+        if cached is not None and cached["found"]:
+            return cached.get("geojson")
+        return None
 
     def _state_info(self, cached):
         """(state_name, state_geojson) for a geocode row dict from _cached()."""
@@ -387,16 +413,26 @@ class Geocoder:
             or addr.get("province") or addr.get("state_district")
         )
         country = addr.get("country") or ""
+        # Boundary polygons (state/country outlines) only serve the map's
+        # overlay toggles. Deferring them to a background prefetch means a
+        # fresh geocode costs ONE rate-limited call instead of up to three;
+        # the polygons arrive from the cache on the journey's final
+        # feasibility pass (cached_info backfills any still-missing ones).
         if country:
             country_query = country
-            country_geojson = self._resolve_country(country_query)
+            country_geojson = self._boundary_from_cache(country_query)
+            self._boundary_pool.submit(self._resolve_country, country_query)
         else:
             country_query = ""  # sentinel: fetched but no country
             country_geojson = None
         state_query = (
             ", ".join(p for p in (state_name, country) if p) or None
         )
-        state_geojson = self._resolve_state(state_query) if state_query else None
+        if state_query:
+            state_geojson = self._boundary_from_cache(state_query)
+            self._boundary_pool.submit(self._resolve_state, state_query)
+        else:
+            state_geojson = None
         self._store(key, location, place.latitude, place.longitude, place.address, True,
                     geojson, state_name=state_name, state_query=state_query,
                     country_name=country or None, country_query=country_query)
@@ -421,12 +457,23 @@ class Geocoder:
         that lacks ``state_query``.  The caller treats ``None`` as a cache miss
         and dispatches the stale stop through the normal re-geocode path, which
         backfills ``state_name`` / ``state_query`` / ``state_geojson``.
+
+        Boundary polygons may still be fetching in the background after a
+        fresh geocode — this method resolves any stragglers synchronously
+        (rate-limited, then cached) so the journey's final feasibility pass
+        returns the complete picture.
         """
         cached = self._cached(_normalize(location))
         if cached is None or (cached["found"] and cached.get("country_query") is None):
             return None  # missing, not found, or legacy row without country data
         state_name, state_geojson = self._state_info(cached)
         country_name, country_geojson = self._country_info(cached)
+        state_query = cached.get("state_query")
+        if state_query and state_geojson is None:
+            state_geojson = self._resolve_state(state_query)
+        country_query = cached.get("country_query")
+        if country_query and country_geojson is None:
+            country_geojson = self._resolve_country(country_query)
         return {
             "lat": cached["lat"], "lng": cached["lng"], "found": cached["found"],
             "geojson": cached.get("geojson"),

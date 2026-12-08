@@ -12,7 +12,6 @@ flowchart LR
     FE -->|POST /api/geocode| API
     API -->|extract text| P["parsers.py<br/>pdfplumber · pandas · openpyxl"]
     API -->|structured prompt| LLM["Local LLM<br/>Ollama / LM Studio (localhost:11434)"]
-    API -->|fallback when LLM offline| H["heuristic parser"]
     API -->|geopy| N["Nominatim"]
     N --> C["geocoding_cache.db (SQLite)"]
 ```
@@ -20,10 +19,16 @@ flowchart LR
 ## Features
 
 - **Upload & input** — drag-and-drop PDF, Excel, CSV, or paste raw text.
-- **Local LLM extraction** — messy itineraries are structured via Ollama / LM Studio
-  (falls back to a lightweight heuristic parser when the LLM is unreachable).
-- **Structured passthrough** — files with Location / Date / Notes / Lat / Lng columns
-  bypass the LLM entirely.
+- **Local LLM extraction** — messy itineraries are structured by AI running
+  locally. Omniroute (a local OpenAI-compatible gateway, default
+  `http://localhost:20128/v1`) is the primary; Ollama / LM Studio is the
+  fallback when the gateway is unreachable. Text and images require one of
+  them running. Tabular CSV/XLSX uploads also go through the model when it's
+  reachable, so route-style cells like "Christchurch to Auckland (via Picton &
+  Wellington)" split into one stop per place; without a model they fall back
+  to deterministic column mapping.
+- **Structured fallback** — files with Location / Date / Notes / Lat / Lng
+  columns parse via simple column mapping when no AI backend is reachable.
 - **Context-aware disambiguation** — the LLM receives contextual instructions to infer
   countries/regions; ambiguous places (e.g. "Hamilton, NZ" vs "Hamilton, USA") are
   flagged for manual resolution.
@@ -47,9 +52,13 @@ flowchart LR
 - **Python** 3.10–3.14 (the backend uses type-union syntax from 3.10+)
 - **Node.js** ≥ 18
 - **npm** ≥ 9
-- **Local LLM** (optional) — [Ollama](https://ollama.com) or LM Studio running on
-  `localhost:11434`. A model like `llama3.2` (3B) or `qwen2.5:3b` works well.
-  Without an LLM the app still works using the heuristic fallback parser.
+- **Local AI** (required for text/image parsing) — either an Omniroute gateway
+  (OpenAI-compatible, default `http://localhost:20128/v1`) or
+  [Ollama](https://ollama.com) / LM Studio on `localhost:11434`. Omniroute is
+  tried first; Ollama is the fallback. A model like `llama3.2` (3B) or
+  `qwen2.5:3b` works well. CSV/XLSX files fall back to deterministic parsing
+  without either; free text and images need a running model (the API returns a
+  clear error otherwise).
 
 ## Quick start
 
@@ -79,10 +88,35 @@ npm run dev
 
 | Variable          | Default                    | Description                                       |
 | ----------------- | -------------------------- | ------------------------------------------------- |
-| `LLM_BASE_URL`    | `http://localhost:11434`   | Ollama / LM Studio base URL                       |
-| `LLM_MODEL`       | `llama3.2`                 | Model name to use for parsing                     |
+| `OMNIROUTE_BASE_URL` | `http://localhost:20128/v1` | Omniroute gateway (primary extraction provider) |
+| `OMNIROUTE_API_KEY` | *(empty)*                | Bearer key for the gateway, if it requires one    |
+| `EXTRACTION_MODEL` | `auto/best-fast`           | Omniroute routing alias for text extraction        |
+| `VISION_MODEL`     | `auto/best-vision`         | Omniroute routing alias for image extraction       |
+| `LLM_BASE_URL`    | `http://localhost:11434`   | Ollama / LM Studio base URL (fallback provider)   |
+| `LLM_MODEL`       | `llama3.2`                 | Preferred Ollama model (falls back to smallest installed) |
+| `OLLAMA_VISION_MODEL` | `llama3.2-vision`       | Ollama vision model; smallest installed model is used when this isn't present |
 | `LLM_TIMEOUT`     | `120`                      | Seconds to wait for an LLM response               |
+| `TABLE_AI_TIMEOUT`| `100`                      | Budget (s) for the AI pass on CSV/XLSX uploads; falls back to deterministic column mapping when exceeded |
 | `GEOCODE_DELAY`   | `1.0`                      | Min seconds between Nominatim requests (policy)   |
+| `JWT_SECRET`      | auto-generated             | JWT signing key; see "Production safety" below   |
+| `CORS_ORIGINS`    | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated allowed browser origins |
+| `APP_ENV`         | `development`              | `production`/`prod` enables deployment safety checks (see below) |
+| `ADMIN_USERNAME`  | `admin`                    | Seeded admin username                             |
+| `ADMIN_PASSWORD`  | `admin123`                  | Seeded admin password (change before deploying)   |
+
+**Production safety:** if `JWT_SECRET` is not set, a random secret is generated
+once and persisted in the gitignored `backend/.jwt_secret` (mode `0600`), so
+existing tokens stay valid across restarts; an explicitly set `JWT_SECRET`
+always wins. With `APP_ENV=production` (or `prod`), the app refuses to start
+while the admin password is still the default — set `ADMIN_PASSWORD` (and
+`JWT_SECRET`) to safe values first. In production the resource-heavy endpoints
+(`/api/parse-itinerary`, `/api/geocode`, `/api/search-location`) also require a
+logged-in user; in local development they stay open so the anonymous "parse
+now, log in to save" flow keeps working.
+
+**Login sessions** live in the browser's `sessionStorage`: a refresh keeps you
+logged in, but closing the browser/tab ends the session (matching how unsaved
+itinerary drafts are handled).
 
 ## API
 
@@ -209,8 +243,9 @@ ollama pull llama3.2
   runs in background threads, so the UI stays responsive.
 - **GPU**: Leaflet renders via canvas / SVG — no GPU acceleration needed.
 - **Disk**: Geocoding cache grows slowly (~1 KB per unique location).
-- **LLM**: Running a 3B model locally uses ~2–4 GB RAM and moderate CPU. The app
-  works fine without it (heuristic fallback).
+- **LLM**: Running a 3B model locally uses ~2–4 GB RAM and moderate CPU. Text,
+  image, and full-fidelity tabular parsing require it; tabular files fall back
+  to deterministic parsing without it.
 
 ## Notes
 

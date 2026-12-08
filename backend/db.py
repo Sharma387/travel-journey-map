@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 DB_PATH = Path(__file__).resolve().parent / "app.db"
@@ -20,9 +20,27 @@ _is_sqlite = DATABASE_URL.startswith("sqlite")
 
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False} if _is_sqlite else {},
+    # timeout = SQLite busy timeout (seconds): sync endpoints run in FastAPI's
+    # threadpool, so two writers can collide — they now wait briefly instead
+    # of raising "database is locked".
+    connect_args={"check_same_thread": False, "timeout": 30} if _is_sqlite else {},
     pool_pre_ping=True,
 )
+
+if _is_sqlite:
+
+    @event.listens_for(engine, "connect")
+    def _sqlite_wal(dbapi_conn, _record):
+        """WAL mode: readers never block the writer (and vice versa).
+
+        The geocoder's cache DB already ran WAL; app.db didn't, which made
+        concurrent writes (saving a journey while another request runs) prone
+        to intermittent lock errors.
+        """
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.close()
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 

@@ -17,6 +17,7 @@ import {
   createJourney,
   updateJourney,
   deleteJourney,
+  setUnauthorizedHandler,
 } from "./api";
 
 const EMPTY_STATUS = { kind: "idle", message: "" };
@@ -104,10 +105,13 @@ function isAbortError(err) {
 const STORAGE_KEY = "travel-journey-map:v1";
 
 // Load the last auto-saved itinerary (or null). Stored payload shape:
-// { stops, source, showLines, showStates, savedAt, light? }
+// { stops, source, showLines, showStates, savedAt, user?, light? }.
+// Drafts live in sessionStorage: they survive a refresh but are cleared when
+// the tab/browser closes, so one user's unsaved work never persists on a
+// shared machine. `user` stamps whose work the draft is (null = anonymous).
 function loadSavedItinerary() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = sessionStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const data = JSON.parse(raw);
     if (!Array.isArray(data.stops) || !data.stops.length) return null;
@@ -117,13 +121,13 @@ function loadSavedItinerary() {
   }
 }
 
-// Persist the current itinerary to localStorage. The quota is small (≈5 MB), so
-// if the full payload (with boundary polygons) doesn't fit we retry: first
+// Persist the current itinerary to sessionStorage. The quota is small (≈5 MB),
+// so if the full payload (with boundary polygons) doesn't fit we retry: first
 // dropping per-city polygons but keeping state + country polygons (the coloring
 // is what matters), then as a last resort markers only (a reload re-fetches).
 function saveItinerary(payload) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     return "full";
   } catch {
     try {
@@ -132,7 +136,7 @@ function saveItinerary(payload) {
         light: true,
         stops: payload.stops.map((s) => ({ ...s, geojson: null })),
       };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(statesOnly));
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(statesOnly));
       return "light";
     } catch {
       try {
@@ -146,7 +150,7 @@ function saveItinerary(payload) {
             country_geojson: null,
           })),
         };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(minimal));
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(minimal));
         return "minimal";
       } catch {
         return "failed";
@@ -163,15 +167,22 @@ export default function App() {
     return m ? m[1] : null;
   });
 
-  // Session (login) — stored in localStorage so a refresh doesn't log out.
+  // Session (login) — stored in sessionStorage: a refresh keeps you logged
+  // in, but closing the browser/logs out (matching the draft behaviour). Older
+  // builds kept sessions in localStorage — read one once as a migration
+  // source so nobody is logged out mid-upgrade.
   const [session, setSession] = useState(() => {
     try {
-      const raw = localStorage.getItem(SESSION_KEY);
+      let raw = sessionStorage.getItem(SESSION_KEY);
+      if (!raw) raw = localStorage.getItem(SESSION_KEY);
       return raw ? JSON.parse(raw) : null;
     } catch {
       return null;
     }
   });
+  // True when the session was ended by an expired/invalid JWT (401), so the
+  // login screen can explain why the user was signed out.
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [page, setPage] = useState("library");
   const [journeys, setJourneys] = useState([]);
   const [journeyId, setJourneyId] = useState(null);
@@ -183,6 +194,14 @@ export default function App() {
   const savedRef = useRef(null);
   if (savedRef.current === null) savedRef.current = session ? null : loadSavedItinerary();
   const saved = savedRef.current;
+
+  // Whose work the on-screen draft is. Stamped into the saved payload so that
+  // when a *different* user logs in on this browser, their predecessor's
+  // unsaved itinerary is cleared instead of shown. Updated only when the work
+  // identity changes (login, fresh parse, opening/creating a journey) — never
+  // on every save or on logout, so logging out doesn't restamp someone's draft
+  // as anonymous and hand it to the next user.
+  const draftOwnerRef = useRef(saved?.user ?? null);
 
   const [stops, setStops] = useState(saved?.stops ?? []);
   const [status, setStatus] = useState(EMPTY_STATUS);
@@ -197,6 +216,25 @@ export default function App() {
   const cancelRef = useRef(null); // AbortController for the current parse/geocode run
   const runSeq = useRef(0); // guards against stale async completions
   const repairedRef = useRef(false); // one-shot state-boundary repair on load
+
+  // One-time cleanup/migration: earlier builds kept the login session AND
+  // drafts in localStorage, where they survived browser restarts (and the
+  // draft could surface for the next user on a shared machine). Move a
+  // lingering session into sessionStorage so it dies with this browser, and
+  // delete the stale draft outright — old drafts are intentionally not
+  // migrated.
+  useEffect(() => {
+    try {
+      const legacySession = localStorage.getItem(SESSION_KEY);
+      if (legacySession && !sessionStorage.getItem(SESSION_KEY)) {
+        sessionStorage.setItem(SESSION_KEY, legacySession);
+      }
+      localStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   useEffect(() => {
     fetch("/api/health")
@@ -218,12 +256,14 @@ export default function App() {
   }, [saved]);
 
   // Auto-save (debounced): every stops/source/toggle change is persisted to
-  // localStorage so a refresh restores the full working session. Debounced
-  // because the table fires onUpdate on every keystroke.
+  // sessionStorage so a refresh restores the full working session. Debounced
+  // because the table fires onUpdate on every keystroke. The payload carries
+  // the draft owner from draftOwnerRef — the effect deliberately does NOT
+  // depend on `session`, so logging out doesn't restamp the draft as anonymous.
   useEffect(() => {
     const t = setTimeout(() => {
       if (!stops.length && !source) return; // nothing meaningful to persist
-      saveItinerary({ stops, source, showLines, showStates, showCountries, savedAt: Date.now() });
+      saveItinerary({ stops, source, showLines, showStates, showCountries, user: draftOwnerRef.current, savedAt: Date.now() });
     }, 600);
     return () => clearTimeout(t);
   }, [stops, source, showLines, showStates, showCountries]);
@@ -236,7 +276,7 @@ export default function App() {
     const flush = () => {
       const { stops, source, showLines, showStates, showCountries } = latestRef.current;
       if (!stops.length && !source) return;
-      saveItinerary({ stops, source, showLines, showStates, showCountries, savedAt: Date.now() });
+      saveItinerary({ stops, source, showLines, showStates, showCountries, user: draftOwnerRef.current, savedAt: Date.now() });
     };
     window.addEventListener("beforeunload", flush);
     return () => window.removeEventListener("beforeunload", flush);
@@ -244,7 +284,7 @@ export default function App() {
 
   const clearSaved = useCallback(() => {
     try {
-      localStorage.removeItem(STORAGE_KEY);
+      sessionStorage.removeItem(STORAGE_KEY);
     } catch {
       /* ignore */
     }
@@ -258,21 +298,62 @@ export default function App() {
     });
   }, []);
 
-  // Log out and go back to the login screen.
-  const logout = useCallback(() => {
+  // End the session. Shared by the manual logout button and the centralized
+  // 401 handler registered with api.js below.
+  const endSession = useCallback((expired) => {
     try {
-      localStorage.removeItem(SESSION_KEY);
+      sessionStorage.removeItem(SESSION_KEY);
     } catch {}
     setSession(null);
     setJourneyId(null);
     setJourneyTitle("");
+    setSessionExpired(expired);
   }, []);
+
+  const logout = useCallback(() => endSession(false), [endSession]);
+
+  // Centralized 401 handling: any API call that answers 401 (expired/invalid
+  // JWT) clears the session and returns the user to the login screen. The
+  // handler is idempotent (safe for parallel failures) and is not wired to the
+  // login endpoint itself — failed logins keep their own error display.
+  useEffect(() => {
+    setUnauthorizedHandler(() => endSession(true));
+    return () => setUnauthorizedHandler(null);
+  }, [endSession]);
 
   const handleLogin = useCallback((res) => {
     const payload = { token: res.access_token, user: res.user };
     try {
-      localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(payload));
     } catch {}
+
+    // Draft privacy: if this browser still holds an unsaved itinerary from a
+    // *different* user (they logged out or left the tab open), clear it off
+    // the map instead of showing them the predecessor's stops. Anonymous
+    // drafts (user: null — parsed while logged out, pending login to save)
+    // are kept, preserving the "parse now, log in to save" flow.
+    let foreignDraft = false;
+    const savedDraft = loadSavedItinerary();
+    if (savedDraft?.user && savedDraft.user !== res.user.username) {
+      foreignDraft = true;
+      try {
+        sessionStorage.removeItem(STORAGE_KEY);
+      } catch {}
+      setStops([]);
+      setSource(null);
+      setJourneyId(null);
+      setJourneyTitle("");
+      setView("all");
+    }
+    // Logging in takes ownership of whatever is (or was) on screen.
+    draftOwnerRef.current = res.user.username;
+
+    setSessionExpired(false);
+    setStatus(
+      foreignDraft
+        ? { kind: "ready", message: "Cleared the previous user's unsaved itinerary from this browser." }
+        : EMPTY_STATUS, // clear any stale "session expired" error
+    );
     setSession(payload);
   }, []);
 
@@ -284,13 +365,15 @@ export default function App() {
     setView("all");
     setPage("map");
     setFlySignal((n) => n + 1);
-  }, []);
+    draftOwnerRef.current = session?.user?.username ?? null; // fresh work is the current user's
+  }, [session?.user?.username]);
 
   const handleOpenJourney = useCallback(
     async (id) => {
       try {
         const j = await fetchJourney(id, session.token);
         setStops(j.stops || []);
+        draftOwnerRef.current = session?.user?.username ?? null; // opened work belongs to whoever opened it
         setSource({
           type: j.source_type || null,
           engine: j.engine || null,
@@ -455,6 +538,7 @@ export default function App() {
       });
       const next = renumber(sortChronologically(res.stops));
       setStops(next);
+      draftOwnerRef.current = session?.user?.username ?? null; // a fresh parse belongs to the current user
       if (!next.length) {
         setStatus({ kind: "error", message: "No stops found in the itinerary." });
         return;
@@ -786,7 +870,10 @@ export default function App() {
   if (!session) {
     return (
       <div className="flex h-full flex-col bg-slate-50">
-        <LoginPage onLogin={handleLogin} />
+        <LoginPage
+          onLogin={handleLogin}
+          notice={sessionExpired ? "Your session expired — please sign in again." : null}
+        />
       </div>
     );
   }
@@ -996,9 +1083,17 @@ function HealthBadge({ health }) {
   if (!health) return <span>backend: unknown</span>;
   const ok = health.status === "ok";
   const llm = health.llm || {};
-  const llmLabel = llm.reachable
-    ? `LLM online${llm.resolved_model ? ` (${llm.resolved_model})` : ""}`
-    : "LLM offline";
+  const omni = llm.omniroute || {};
+  const fb = llm.fallback || {};
+  // Reflect the real provider order: Omniroute (primary) → Ollama (fallback).
+  let llmLabel;
+  if (omni.reachable) {
+    llmLabel = `AI online · Omniroute${omni.model ? ` (${omni.model})` : ""}`;
+  } else if (fb.reachable) {
+    llmLabel = `AI online · Ollama${fb.resolved_model ? ` (${fb.resolved_model})` : ""}`;
+  } else {
+    llmLabel = llm.reachable ? "AI online" : "AI offline";
+  }
   return (
     <span className="flex items-center gap-1.5">
       <span className={`h-2 w-2 rounded-full ${ok ? "bg-emerald-500" : "bg-red-500"}`} />

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import jwt
 from fastapi import Depends, HTTPException
@@ -15,7 +17,33 @@ from sqlalchemy.orm import Session
 from db import get_db
 from models import User
 
-SECRET_KEY = os.environ.get("JWT_SECRET", "dev-secret-change-me-in-production")
+# JWT signing secret — local-first with no predictable fallback:
+#   1. JWT_SECRET env var (explicit config always wins)
+#   2. a random secret persisted in backend/.jwt_secret (gitignored, 0600)
+#   3. freshly generated + persisted when the file doesn't exist yet
+# Persisting the generated secret keeps tokens valid across restarts.
+_SECRET_FILE = Path(__file__).resolve().parent / ".jwt_secret"
+
+
+def _load_secret() -> str:
+    """Return the signing secret (env var → persisted file → generate)."""
+    explicit = os.environ.get("JWT_SECRET")
+    if explicit:
+        return explicit
+    if _SECRET_FILE.is_file():
+        stored = _SECRET_FILE.read_text(encoding="utf-8").strip()
+        if stored:
+            return stored
+    generated = secrets.token_urlsafe(48)
+    # os.open with mode 0600 restricts permissions at creation time on
+    # POSIX; on Windows the mode is mostly ignored, which is fine.
+    fd = os.open(_SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(generated)
+    return generated
+
+
+SECRET_KEY = _load_secret()
 ALGORITHM = "HS256"
 TOKEN_TTL = timedelta(days=7)
 PBKDF2_ITERATIONS = 200_000

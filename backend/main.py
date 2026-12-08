@@ -15,6 +15,7 @@ Designed to run on modest hardware alongside a local Ollama / LM Studio instance
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -24,7 +25,7 @@ from datetime import date
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -34,7 +35,9 @@ from journey_routes import router as journey_router
 from extraction_provider import (
     EXTRACTION_MODEL,
     OLLAMA_VISION_MODEL,
+    OMNIROUTE_BASE_URL,
     VISION_MODEL,
+    omniroute_reachable,
     query_ollama_vision,
     query_omniroute_text,
     query_omniroute_vision,
@@ -42,14 +45,13 @@ from extraction_provider import (
 from ocr import extract_image_text, extract_pdf_ocr_text
 from db import init_db
 from models import User
-from security import hash_password
+from security import get_current_user, hash_password
 from geocoder import Geocoder
 from parsers import (
     _year_is_sane,
     classify_category,
     extract_content,
     feasibility_check,
-    heuristic_parse,
 )
 
 log = logging.getLogger("uvicorn.error")
@@ -60,11 +62,28 @@ log = logging.getLogger("uvicorn.error")
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:11434").rstrip("/")
 LLM_MODEL = os.environ.get("LLM_MODEL", "llama3.2")
 LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "120"))
+# Budget for the AI attempt on tabular uploads (CSV/XLSX). They have a
+# deterministic fallback, so a slow model must not stall the response past the
+# frontend's own request timeout (~120 s) — the structured mapping answers
+# instead, and the user can retry when the model is warmer.
+TABLE_AI_TIMEOUT = float(os.environ.get("TABLE_AI_TIMEOUT", "100"))
 GEOCODE_DELAY = float(os.environ.get("GEOCODE_DELAY", "1.0"))
 
+# CORS — the Vite dev server proxies /api requests server-side, so browsers
+# only hit CORS on direct cross-origin calls. Default: the local frontend
+# origins. Override with CORS_ORIGINS (comma-separated) when hosting elsewhere.
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get(
+        "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if origin.strip()
+]
+
 # Admin bootstrap — override in production via env vars.
+DEFAULT_ADMIN_PASSWORD = "admin123"
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD)
 ADMIN_DISPLAY_NAME = os.environ.get("ADMIN_DISPLAY_NAME", "Administrator")
 
 
@@ -89,8 +108,25 @@ def _seed_admin() -> None:
             )
 
 
+def _check_deployment_safety() -> None:
+    """Refuse to start in production with the default admin password.
+
+    Local development keeps the zero-config default; setting
+    ``APP_ENV=production`` (or ``prod``) opts into this safety check.
+    """
+    env = os.environ.get("APP_ENV", "development").lower()
+    effective = os.environ.get("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD)
+    if env in ("production", "prod") and effective == DEFAULT_ADMIN_PASSWORD:
+        raise RuntimeError(
+            "APP_ENV is 'production' but the admin password is still the "
+            f"default ({DEFAULT_ADMIN_PASSWORD!r}). Set ADMIN_PASSWORD and "
+            "JWT_SECRET to safe values before deploying."
+        )
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    _check_deployment_safety()
     init_db()
     _seed_admin()
     yield
@@ -100,8 +136,8 @@ app = FastAPI(title="Travel Journey Map API", version="2.0.0", lifespan=lifespan
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # local single-user tool; restrict before deploying
-    allow_credentials=False,
+    allow_origins=CORS_ORIGINS,  # local frontend only; override via CORS_ORIGINS
+    allow_credentials=False,  # JWT auth via Authorization header, not cookies
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -110,6 +146,22 @@ app.include_router(auth_router)
 app.include_router(journey_router)
 
 geocoder = Geocoder(delay=GEOCODE_DELAY)
+
+# In production, the heavy endpoints (parse / geocode / search) burn real
+# resources — Nominatim quota, OCR CPU, local-LLM time — so they require a
+# login. Local development keeps them open so the anonymous "parse now, log
+# in to save" flow keeps working.
+_IS_PRODUCTION = os.environ.get("APP_ENV", "development").lower() in ("production", "prod")
+
+if _IS_PRODUCTION:
+
+    def _heavy_guard(user: User = Depends(get_current_user)) -> User:
+        return user
+
+else:
+
+    async def _heavy_guard() -> None:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -122,7 +174,7 @@ Extract the sequence of VISITED LOCATIONS (cities, attractions, regions).
 
 Today's date is {TODAY} — use it to classify each stop's status.
 
-Return a JSON array. Each element is an object with exactly these keys:
+Return a JSON array. Each element is an object with these required keys:
 - "order": integer, 1-based position in the journey
 - "location": the short place name, e.g. "Paris" or "Eiffel Tower"
 - "exact_location": the full context-aware place name including city, \
@@ -137,11 +189,18 @@ today's date ({TODAY})
 - "confirmed": true when you are confident this is a real visited stop; false \
 when uncertain (e.g. it might be pure transit, a hotel, or the place name is \
 unclear from the messy input).
+- "lat" and "lng": numbers — copy them EXACTLY from the input text when it \
+provides numeric coordinates for the stop; otherwise omit both keys entirely. \
+NEVER invent, estimate, or guess coordinates.
 
 Rules:
 1. Keep the chronological order of the journey.
-2. If one line lists several places (e.g. "Day 3: London -> Cambridge -> York"), \
-create one entry per place, preserving order and the date.
+2. NEVER copy a multi-place phrase into a single stop. If one line mentions \
+several places, create one entry per place in travel order. This includes \
+routes like "Day 3: London -> Cambridge -> York" (three stops) and \
+"Christchurch to Auckland (via Picton & Wellington)" — that is FOUR stops: \
+Christchurch, Picton, Wellington, Auckland. "A to B" means A and B are both \
+stops; every place after "via" is also a stop.
 3. If a date range covers several stops, apply that date to all of them.
 4. Only include actual visited destinations; skip pure transit/connection flights \
 unless they are a stop.
@@ -158,18 +217,33 @@ country) to geocode unambiguously.
 
 IMPORTANT: Return ONE array element per visited location. If the itinerary has N \
 distinct stops, the array MUST have exactly N elements. Do not stop early.
-
-Itinerary text:
-<<<ITINERARY>>>
 """
+
+
+class LLMOutputTruncated(RuntimeError):
+    """The LLM hit its output-token limit mid-JSON.
+
+    Slicing a truncated response to the last "]" would parse as a valid — but
+    incomplete — array, silently dropping stops. Callers must surface this
+    instead of parsing the partial output.
+    """
 
 
 def _build_prompt(text: str) -> str:
     today = date.today().isoformat()
     return (
         LLM_PROMPT.replace("{TODAY}", today)
-        .replace("<<<ITINERARY>>>", text[:12000])
+        + f"\nItinerary text:\n{text[:12000]}"
     )
+
+
+def _vision_instructions() -> str:
+    """The shared extraction rules sent alongside an image.
+
+    Vision requests can't append free text like the text path can, so the same
+    rule/schema block is passed as the message content next to the image.
+    """
+    return LLM_PROMPT.replace("{TODAY}", date.today().isoformat())
 
 
 def _parse_llm_json(content: str) -> list[dict[str, Any]]:
@@ -213,7 +287,11 @@ def _parse_llm_json(content: str) -> list[dict[str, Any]]:
 
 
 async def _query_llm(text: str, model: str | None = None) -> list[dict[str, Any]]:
-    """Ask the local LLM to structure the itinerary; raises on any failure."""
+    """Ask the local LLM to structure the itinerary; raises on any failure.
+
+    Raises ``LLMOutputTruncated`` when the model hit its output-token limit —
+    a truncated JSON array must not be parsed as if it were complete.
+    """
     prompt = _build_prompt(text)
     effective = model or LLM_MODEL
 
@@ -224,7 +302,7 @@ async def _query_llm(text: str, model: str | None = None) -> list[dict[str, Any]
             "model": effective,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.0,
-            "max_tokens": 4096,
+            "max_tokens": 8192,
         }
     else:
         # Ollama native generate endpoint
@@ -235,7 +313,7 @@ async def _query_llm(text: str, model: str | None = None) -> list[dict[str, Any]
             "stream": False,
             # NOTE: not using format="json" — it causes some models
             # (qwen2.5-coder, gemma4) to emit only a single object.
-            "num_predict": 4096,
+            "num_predict": 8192,
             "options": {"temperature": 0.0},
         }
 
@@ -245,8 +323,17 @@ async def _query_llm(text: str, model: str | None = None) -> list[dict[str, Any]
         data = response.json()
 
     if LLM_BASE_URL.endswith("/v1"):
-        content = data["choices"][0]["message"]["content"]
+        choice = (data.get("choices") or [{}])[0]
+        if choice.get("finish_reason") == "length":
+            raise LLMOutputTruncated(
+                f"model output was cut off at the token limit ({effective})"
+            )
+        content = choice.get("message", {}).get("content", "")
     else:
+        if data.get("done_reason") == "length":
+            raise LLMOutputTruncated(
+                f"model output was cut off at the token limit ({effective})"
+            )
         content = data.get("response", "")
 
     return _parse_llm_json(content)
@@ -256,8 +343,8 @@ async def _fetch_models() -> list[str]:
     """Return the model names installed on the local LLM server.
 
     Empty list means the server is unreachable, responded with an error, or has
-    no models — in all of those cases the LLM path is skipped and parsing falls
-    back to the built-in heuristic parser instantly.
+    no models — the AI extraction path then reports "unavailable" and the API
+    asks the user to start their local model server.
     """
     url = (
         f"{LLM_BASE_URL}/api/tags"
@@ -301,18 +388,31 @@ def _pick_model(available: list[str]) -> str | None:
     return min(available, key=size)
 
 
+def _resolve_vision_model(available: list[str]) -> str:
+    """Ollama vision fallback model: the configured one when installed, else
+    the smallest available model (many setups have no dedicated vision model,
+    and a hard-coded missing name would 404 the fallback every time)."""
+    if OLLAMA_VISION_MODEL in available:
+        return OLLAMA_VISION_MODEL
+    return _pick_model(available) or OLLAMA_VISION_MODEL
+
+
 def _clean_iso(value: Any) -> str:
     """Trim any value to a bare ISO date (YYYY-MM-DD), or ``""``.
 
     Dates carrying an implausible year (typos like 2918 instead of 2018) are
     dropped entirely so they don't produce a nonsense "Upcoming" category.
+    LLM dates may carry time parts or trailing text, so only the leading
+    YYYY-MM-DD slice is validated via the stdlib — impossible dates such as
+    2024-13-45 are rejected too, not just malformed strings.
     """
     if value is None:
         return ""
-    m = re.match(r"^(\d{4}-\d{2}-\d{2})", str(value).strip())
-    if not m:
+    try:
+        parsed = date.fromisoformat(str(value).strip()[:10])
+    except ValueError:
         return ""
-    return m.group(1) if _year_is_sane(int(m.group(1)[:4])) else ""
+    return parsed.isoformat() if _year_is_sane(parsed.year) else ""
 
 
 def _normalize_stops(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -392,27 +492,47 @@ async def health() -> dict[str, Any]:
 
 
 async def _llm_info() -> dict[str, Any]:
-    """Cheap probe of the local LLM: reachability + installed model names."""
+    """Probe the extraction stack: Omniroute (primary) + Ollama (fallback)."""
     available = await _fetch_models()
     resolved = _pick_model(available) if available else None
+    omni_up = await omniroute_reachable()
     return {
+        # Top-level "reachable" now means: some AI backend (primary or
+        # fallback) can serve parsing requests.
+        "primary": "omniroute",
+        "reachable": omni_up or bool(available),
         "url": LLM_BASE_URL,
         "model": LLM_MODEL,
         "resolved_model": resolved,
-        "reachable": bool(available),
         "available_models": available,
+        "omniroute": {
+            "url": OMNIROUTE_BASE_URL,
+            "model": EXTRACTION_MODEL,
+            "reachable": omni_up,
+        },
+        "fallback": {
+            "provider": "ollama",
+            "url": LLM_BASE_URL,
+            "reachable": bool(available),
+            "resolved_model": resolved,
+        },
     }
 
 
-async def _ai_extract_text(text: str) -> tuple[list[dict[str, Any]], str, str | None, bool]:
-    """AI extraction from text: Omniroute → Ollama → heuristic.
+async def _ai_extract_text(
+    text: str,
+) -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
+    """AI extraction from text: Omniroute → Ollama. No heuristic fallback.
 
-    Returns ``(stops, provider, model, llm_used)``. ``provider`` is one of
-    ``omniroute``, ``ollama``, or ``heuristic``.
+    Returns ``(stops, provider, model, llm_used)``. ``provider`` is
+    ``omniroute`` or ``ollama`` on success, ``"unavailable"`` when no AI
+    backend could be reached (callers should ask the user to start their
+    local model server), or ``None`` when an AI ran but extracted nothing.
     """
     prompt = _build_prompt(text)
 
     raw = await query_omniroute_text(prompt)
+    omniroute_reached = bool(raw)
     if raw:
         try:
             stops = _normalize_stops(_parse_llm_json(raw))
@@ -428,17 +548,24 @@ async def _ai_extract_text(text: str) -> tuple[list[dict[str, Any]], str, str | 
             stops = _normalize_stops(await _query_llm(text, model=model))
             if stops:
                 return stops, "ollama", model, True
+        except LLMOutputTruncated:
+            raise  # surface truncation — parsing the partial array loses stops
         except Exception as exc:
             log.warning("LLM parse failed (%s): %r", exc, model)
 
-    stops = _normalize_stops(heuristic_parse(text))
-    return stops, "heuristic", None, bool(stops)
+    # The local AI is the only parser — never silently fall back to regex
+    # heuristics. Distinguish "nothing reachable" from "AI ran, found
+    # nothing" so the API layer can raise the right error.
+    if not (omniroute_reached or model):
+        return [], "unavailable", None, False
+    return [], None, None, False
 
 
 @app.post("/api/parse-itinerary")
 async def parse_itinerary(
     file: UploadFile | None = File(default=None),
     text: str | None = Form(default=None),
+    _auth: User | None = Depends(_heavy_guard),
 ) -> dict[str, Any]:
     if file is None and not (text or "").strip():
         raise HTTPException(
@@ -475,20 +602,54 @@ async def parse_itinerary(
     engine: str = "structured" if content.get("structured") else ""
     provider: str | None = None
 
-    # 1. Structured fast-path (known table columns — no AI needed).
+    # 1. Tabular sources (recognised columns): the AI interprets the table
+    #    text like any other itinerary, so multi-place route cells
+    #    ("Christchurch to Auckland via Picton & Wellington") become one stop
+    #    per place and date ranges apply per stop. The deterministic column
+    #    mapping remains as the fallback for when no AI backend is reachable.
     if content.get("structured"):
-        stops = _normalize_stops(content["structured"])
-        engine = "structured"
-        provider = "structured"
+        stops, provider, llm_model, llm_used = [], None, None, False
+        try:
+            stops, provider, llm_model, llm_used = await asyncio.wait_for(
+                _ai_extract_text(content["text"]), timeout=TABLE_AI_TIMEOUT
+            )
+        except LLMOutputTruncated:
+            # A table whose AI response was cut off still parses via the
+            # deterministic mapping — better than failing the request.
+            log.warning("AI parse of tabular upload was cut off; using structured fallback.")
+        except TimeoutError:
+            # The model was too slow for this table — answer with the
+            # deterministic mapping instead of stalling past the frontend's
+            # request timeout.
+            log.warning(
+                "AI parse of tabular upload exceeded %.0fs; using structured fallback.",
+                TABLE_AI_TIMEOUT,
+            )
+        if llm_used and stops:
+            engine = "ai"
+        else:
+            stops = _normalize_stops(content["structured"])
+            engine = "structured"
+            provider = "structured"
 
     # 2. Image: OCR first, then the normal text AI path.
     elif content.get("source_type") == "image":
         ocr_text = await run_in_threadpool(extract_image_text, data)
         if ocr_text.strip():
-            stops, provider, llm_model, llm_used = await _ai_extract_text(ocr_text)
+            try:
+                stops, provider, llm_model, llm_used = await _ai_extract_text(ocr_text)
+            except LLMOutputTruncated:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "The AI's response was cut off — this itinerary is too "
+                        "long for a single extraction. Split it into parts and "
+                        "parse each separately."
+                    ),
+                )
             if provider in ("omniroute", "ollama"):
                 provider = f"ocr+{provider}"
-            engine = "ai" if llm_used else "heuristic"
+            engine = "ai" if llm_used else ""
             content["text"] = ocr_text  # preview the OCR'd text
 
         if not stops:
@@ -498,15 +659,20 @@ async def parse_itinerary(
                     "tiff": "image/tiff"}.get(
                 (file.filename or "").split(".")[-1].lower(), "image/png"
             )
-            raw = await query_omniroute_vision(data, mime)
+            raw = await query_omniroute_vision(data, mime, _vision_instructions())
             if raw:
                 provider = "vision"
                 llm_model = VISION_MODEL
             else:
-                raw = await query_ollama_vision(data, mime)
+                # Ollama vision fallback — use the configured vision model only
+                # when it's actually installed, else the smallest available.
+                vision_model = _resolve_vision_model(await _fetch_models())
+                raw = await query_ollama_vision(
+                    data, mime, _vision_instructions(), model=vision_model
+                )
                 if raw:
                     provider = "vision"
-                    llm_model = OLLAMA_VISION_MODEL
+                    llm_model = vision_model
             if raw:
                 try:
                     stops = _normalize_stops(_parse_llm_json(raw))
@@ -528,12 +694,31 @@ async def parse_itinerary(
                 ),
             )
 
-    # 3. Text / PDF / DOCX: the AI-first text path.
+    # 3. Text / PDF / DOCX: the AI-only text path (no heuristic fallback).
     else:
-        stops, provider, llm_model, llm_used = await _ai_extract_text(content["text"])
-        engine = "ai" if llm_used else "heuristic"
+        try:
+            stops, provider, llm_model, llm_used = await _ai_extract_text(content["text"])
+        except LLMOutputTruncated:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "The AI's response was cut off — this itinerary is too "
+                    "long for a single extraction. Split it into parts and "
+                    "parse each separately."
+                ),
+            )
+        engine = "ai" if llm_used else ""
 
     if not stops:
+        if provider == "unavailable":
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "No AI backend is reachable for parsing — start your local "
+                    "model server (e.g. `ollama serve`) or configure the "
+                    "extraction provider, then retry."
+                ),
+            )
         raise HTTPException(
             status_code=422,
             detail="No locations found in the provided itinerary.",
@@ -576,7 +761,10 @@ class SearchLocationRequest(BaseModel):
 
 
 @app.post("/api/search-location")
-async def search_location(request: SearchLocationRequest) -> dict[str, Any]:
+async def search_location(
+    request: SearchLocationRequest,
+    _auth: User | None = Depends(_heavy_guard),
+) -> dict[str, Any]:
     query = request.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Provide a non-empty 'query'.")
@@ -587,7 +775,10 @@ async def search_location(request: SearchLocationRequest) -> dict[str, Any]:
 
 
 @app.post("/api/geocode")
-async def geocode(request: GeocodeRequest) -> dict[str, Any]:
+async def geocode(
+    request: GeocodeRequest,
+    _auth: User | None = Depends(_heavy_guard),
+) -> dict[str, Any]:
     if request.stops:
         return await _geocode_stops(request.stops)
 

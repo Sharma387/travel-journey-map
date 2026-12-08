@@ -297,6 +297,14 @@ export default function MapView({
                   </span>
                 )}
                 {s.notes && <div className="mt-0.5 text-slate-500">{s.notes}</div>}
+                {s.lat != null && s.lng != null && (
+                  <div
+                    className="mt-0.5 font-mono text-[10px] text-slate-400"
+                    title="Coordinates of this stop"
+                  >
+                    lat {s.lat.toFixed(4)}, lng {s.lng.toFixed(4)}
+                  </div>
+                )}
                 {s.is_ambiguous && (
                   <div className="mt-1 rounded bg-amber-50 px-1.5 py-1 text-[10px] text-amber-700">
                     ⚠ {s.warning || "Ambiguous location — verify the region."}

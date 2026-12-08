@@ -25,7 +25,13 @@ export default function ReviewPanel({
   onDisambiguate,
   onLocate,
 }) {
-  const uncertain = stops.filter((s) => s.confirmed === false).length;
+  const uncertain = stops.filter((s) => s.confirmed === false);
+  // Problem stops come FIRST so a quick review pass doesn't require scanning
+  // the whole list — stable sort keeps the original order within each group.
+  // The Order column still shows each stop's real position in the journey.
+  const displayStops = [...stops].sort(
+    (a, b) => (a.confirmed === false ? 0 : 1) - (b.confirmed === false ? 0 : 1),
+  );
 
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col p-4 lg:p-6">
@@ -46,17 +52,26 @@ export default function ReviewPanel({
               ✨ {providerLabel(source)}
             </span>
           )}
-          {uncertain > 0 && (
+          {uncertain.length > 0 && (
             <span className="rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-medium text-amber-700">
-              ⚠ {uncertain} uncertain
+              ⚠ {uncertain.length} need review — shown first
             </span>
           )}
         </div>
       </div>
 
+      {uncertain.length > 0 && (
+        <div className="mb-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          The AI was unsure about {uncertain.length} stop
+          {uncertain.length === 1 ? "" : "s"} (possible transit stop, unclear
+          name, or guesswork). They are listed first and highlighted below —
+          check them before plotting.
+        </div>
+      )}
+
       <div className="min-h-0 flex-1 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
         <ItineraryTable
-          stops={stops}
+          stops={displayStops}
           onUpdate={onUpdate}
           onAdd={onAdd}
           onDelete={onDelete}
